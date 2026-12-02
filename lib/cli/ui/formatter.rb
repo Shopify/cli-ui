@@ -2,7 +2,6 @@
 # frozen_string_literal: true
 
 require('cli/ui')
-require('strscan')
 
 module CLI
   module UI
@@ -55,6 +54,20 @@ module CLI
 
       DISCARD_BRACES = 0..-3
 
+      # The parser no longer uses these two. They stay defined because they are
+      # public, and warn when deprecation warnings are enabled.
+      deprecate_constant :SCAN_BODY, :DISCARD_BRACES
+
+      # The parser walks @text by byte offset. String#byteindex searches forward
+      # from an offset, and \G pins a pattern to match only at that offset.
+      # GLYPH_AT, WIDGET_AT and FUNCNAME_AT are SCAN_GLYPH, SCAN_WIDGET and
+      # SCAN_FUNCNAME anchored that way, with named captures.
+      DELIMITER   = Regexp.union(BEGIN_EXPR, END_EXPR)
+      GLYPH_AT    = /\G(?<handle>.)}}/
+      WIDGET_AT   = %r[\G@widget/(?<handle>\w+):(?<args>.*?)}}]
+      FUNCNAME_AT = /\G(?<name>\w+):/
+      private_constant :DELIMITER, :GLYPH_AT, :WIDGET_AT, :FUNCNAME_AT
+
       LITERAL_BRACES = Class.new
 
       #: type stack = Array[String | LITERAL_BRACES]
@@ -99,7 +112,7 @@ module CLI
       #: (?Hash[String, String] sgr_map, ?enable_color: bool) -> String
       def format(sgr_map = SGR_MAP, enable_color: CLI::UI.enable_color?)
         @nodes.replace([])
-        stack = parse_body(StringScanner.new(@text))
+        stack = parse(@text.frozen? ? @text : @text.dup.freeze)
         prev_fmt = nil #: stack?
         content = @nodes.each_with_object(+'') do |(text, fmt), str|
           if prev_fmt != fmt && enable_color
@@ -141,71 +154,86 @@ module CLI
         CLI::UI::ANSI.sgr(sgr) + text
       end
 
-      #: (StringScanner sc, stack stack) -> stack
-      def parse_expr(sc, stack)
-        if (match = sc.scan(SCAN_GLYPH))
-          glyph_handle = match[0] #: as !nil
-          begin
-            glyph = Glyph.lookup(glyph_handle)
-            emit(glyph.char, [glyph.color.name.to_s])
-          rescue Glyph::InvalidGlyphHandle
-            index = sc.pos - 2 # rewind past '}}'
-            raise FormatError.new(
-              "invalid glyph handle at index #{index}: '#{glyph_handle}'",
-              @text,
-              index,
-            )
+      # Splits +text+ into nodes at each {{ and }}, and returns the stack of
+      # formats still open at the end. Positions are byte offsets into +text+.
+      # +text+ is frozen so that String#byteindex doesn't copy it on each match.
+      #
+      #: (String text) -> stack
+      def parse(text)
+        stack = [] #: stack
+        pos = 0
+        while (delimiter = text.byteindex(DELIMITER, pos))
+          emit_slice(text, pos, delimiter, stack)
+          pos = delimiter + 2
+          # {{ and }} differ in their first byte.
+          if text.getbyte(delimiter) == END_EXPR.getbyte(0)
+            emit(END_EXPR, stack) if stack.pop.is_a?(LITERAL_BRACES)
+          elsif text.byteindex(GLYPH_AT, pos)
+            match = Regexp.last_match #: as !nil
+            pos += match.to_s.bytesize
+            emit_glyph(match, pos)
+          elsif text.byteindex(WIDGET_AT, pos)
+            match = Regexp.last_match #: as !nil
+            pos += match.to_s.bytesize
+            emit_widget(match, pos, stack)
+          elsif text.byteindex(FUNCNAME_AT, pos)
+            funcname = Regexp.last_match(:name) #: as !nil
+            pos += funcname.bytesize + 1 # skip the ':'
+            stack.push(funcname)
+          else
+            # We read a {{ but it's not apparently Formatter syntax.
+            # We could error, but it's nicer to just pass through as text.
+            # We do kind of assume that the text will probably have balanced
+            # pairs of {{ }} at least.
+            emit(BEGIN_EXPR, stack)
+            stack.push(LITERAL_BRACES.new)
           end
-        elsif (match = sc.scan(SCAN_WIDGET))
-          match_data = SCAN_WIDGET.match(match) #: as !nil # Regexp.last_match doesn't work here
-          widget_handle = match_data['handle'] #: as !nil
-          begin
-            widget = Widgets.lookup(widget_handle)
-            args = match_data['args'] #: as !nil
-            emit(widget.call(args), stack)
-          rescue Widgets::InvalidWidgetHandle
-            index = sc.pos - 2 # rewind past '}}'
-            raise(FormatError.new(
-              "invalid widget handle at index #{index}: '#{widget_handle}'",
-              @text,
-              index,
-            ))
-          end
-        elsif (match = sc.scan(SCAN_FUNCNAME))
-          funcname = match.chop
-          stack.push(funcname)
-        else
-          # We read a {{ but it's not apparently Formatter syntax.
-          # We could error, but it's nicer to just pass through as text.
-          # We do kind of assume that the text will probably have balanced
-          # pairs of {{ }} at least.
-          emit('{{', stack)
-          stack.push(LITERAL_BRACES.new)
         end
-        parse_body(sc, stack)
+        emit_slice(text, pos, text.bytesize, stack)
         stack
       end
 
-      #: (StringScanner sc, ?stack stack) -> stack
-      def parse_body(sc, stack = [])
-        match = sc.scan(SCAN_BODY)
-        if match&.end_with?(BEGIN_EXPR)
-          text = match[DISCARD_BRACES] #: as !nil
-          emit(text, stack)
-          parse_expr(sc, stack)
-        elsif match&.end_with?(END_EXPR)
-          text = match[DISCARD_BRACES] #: as !nil
-          emit(text, stack)
-          if stack.pop.is_a?(LITERAL_BRACES)
-            emit('}}', stack)
-          end
-          parse_body(sc, stack)
-        elsif match
-          emit(match, stack)
-        else
-          emit(sc.rest, stack)
-        end
-        stack
+      # +pos+ is the byte offset just past the glyph's closing }}.
+      #
+      #: (MatchData match, Integer pos) -> void
+      def emit_glyph(match, pos)
+        glyph_handle = match[:handle] #: as !nil
+        glyph = Glyph.lookup(glyph_handle)
+        emit(glyph.char, [glyph.color.name.to_s])
+      rescue Glyph::InvalidGlyphHandle
+        index = pos - 2 # rewind past '}}'
+        raise FormatError.new(
+          "invalid glyph handle at index #{index}: '#{glyph_handle}'",
+          @text,
+          index,
+        )
+      end
+
+      # +pos+ is the byte offset just past the widget's closing }}.
+      #
+      #: (MatchData match, Integer pos, stack stack) -> void
+      def emit_widget(match, pos, stack)
+        widget_handle = match[:handle] #: as !nil
+        args = match[:args] #: as !nil
+        widget = Widgets.lookup(widget_handle)
+        emit(widget.call(args), stack)
+      rescue Widgets::InvalidWidgetHandle
+        index = pos - 2 # rewind past '}}'
+        raise(FormatError.new(
+          "invalid widget handle at index #{index}: '#{widget_handle}'",
+          @text,
+          index,
+        ))
+      end
+
+      # Emits the bytes of +text+ from +from+ up to, but not including, +to+.
+      #
+      #: (String text, Integer from, Integer to, stack stack) -> void
+      def emit_slice(text, from, to, stack)
+        return if from == to
+
+        slice = text.byteslice(from, to - from) #: as !nil
+        emit(slice, stack)
       end
 
       #: (String text, stack stack) -> void
